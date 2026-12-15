@@ -161,7 +161,6 @@ public final class MainActivity extends Activity {
 
     private void buildUi() {
         pal = new Palette(this);
-        applySystemBars();
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(pal.bg);
@@ -391,20 +390,23 @@ public final class MainActivity extends Activity {
         root.addView(logCard);
 
         setContentView(scroll);
+        applySystemBars();
     }
 
     private void applySystemBars() {
-        Window w = getWindow();
-        w.setStatusBarColor(pal.bg);
-        w.setNavigationBarColor(pal.bg);
-        if (Build.VERSION.SDK_INT >= 30) {
-            WindowInsetsController ctrl = w.getInsetsController();
-            if (ctrl != null) {
-                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                ctrl.setSystemBarsAppearance(pal.dark ? 0 : mask, mask);
+        try {
+            Window w = getWindow();
+            w.setStatusBarColor(pal.bg);
+            w.setNavigationBarColor(pal.bg);
+            if (Build.VERSION.SDK_INT >= 30 && w.getDecorView() != null) {
+                WindowInsetsController ctrl = w.getInsetsController();
+                if (ctrl != null) {
+                    int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                            | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                    ctrl.setSystemBarsAppearance(pal.dark ? 0 : mask, mask);
+                }
             }
-        }
+        } catch (Throwable ignored) {}
     }
 
     private void refreshEnvironment() {
