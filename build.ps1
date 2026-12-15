@@ -20,7 +20,7 @@ $Pkg = if ($ManifestText -match 'package="([^"]+)"') { $Matches[1] } else { "io.
 $VerCode = if ($ManifestText -match 'android:versionCode="([^"]+)"') { $Matches[1] } else { "1" }
 $Ver = if ($ManifestText -match 'android:versionName="([^"]+)"') { $Matches[1] } else { "0.1.0" }
 
-$ReleaseTag = "$VerCode-$Ver"
+$ReleaseTag = "v$Ver"
 $ReleaseDir = Join-Path $Here ("release\" + $ReleaseTag)
 New-Item -ItemType Directory -Path $ReleaseDir -Force | Out-Null
 $OutApk = Join-Path $ReleaseDir ("${Pkg}_v${Ver}.apk")
