@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SamMiHealthSync</string>
+    <string name="xposed_desc">三星健康与小米运动健康双向按类数据互通模块（支持虚拟 Galaxy Watch 设备）</string>
+</resources>
