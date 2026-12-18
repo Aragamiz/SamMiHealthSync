@@ -191,7 +191,7 @@ public final class MainActivity extends Activity {
         root.addView(headerRow);
 
         TextView sub = new TextView(this);
-        sub.setText("v0.1.0 · 三星健康 ↔ 小米运动健康双向按类互通");
+        sub.setText("v0.2.0 · 三星健康 ↔ 小米运动健康双向按类互通");
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         sub.setTextColor(pal.textSecondary);
         sub.setPadding(0, dp(3), 0, dp(16));
@@ -595,7 +595,7 @@ public final class MainActivity extends Activity {
         SharedPreferences sp = getSharedPreferences("sammihealthsync_prefs", MODE_PRIVATE);
         if (!force && sp.getBoolean("onboarding_done", false)) return;
 
-        String msg = "欢迎使用 SamMiHealthSync v0.1.0！\n\n" +
+        String msg = "欢迎使用 SamMiHealthSync v0.2.0！\n\n" +
                 "1. 启用 LSPosed 模块\n" +
                 "本模块已声明静态作用域（三星健康、小米运动健康、本应用）。请在 LSPosed 中开启模块后，强停一次三星健康与小米运动健康。\n\n" +
                 "2. 授予 Root 权限\n" +

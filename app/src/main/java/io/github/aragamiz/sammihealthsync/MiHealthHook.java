@@ -3,6 +3,7 @@ package io.github.aragamiz.sammihealthsync;
 import android.app.Application;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.os.Bundle;
@@ -25,15 +26,28 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public final class MiHealthHook {
     private static final String PROVIDER_CLASS = "com.xiaomi.fitness.dataprovider.DataContentProvider";
     private static final String RECORDER_CLASS = "com.xiaomi.fit.fitness.impl.FitnessDataRecorderImpl";
+    private static final String DB_UPDATER_CLASS = "com.xiaomi.fit.fitness.remote.FitnessDBDataUpdater";
+    private static final String SUMMARY_SYNC_CLASS = "com.xiaomi.fitness.aggregation.summary.SummarySyncManager";
+    private static final String HEALTHKIT_CTRL_CLASS = "com.xiaomi.fit.fitness.persist.db.utils.HealthKitDataController";
+    private static final String SPORT_REPORT_CLASS = "com.xiaomi.fit.data.common.data.sport.SportBasicReport";
+    private static final String FITNESS_DATA_ID_BUILDER_CLASS = "com.xiaomi.fit.data.common.data.mi.FitnessDataId$Builder";
     private static final String ITEM_PKG = "com.xiaomi.fit.fitness.export.data.item";
     private static final String SLEEP_STATE_ITEM_CLASS = "com.xiaomi.fit.data.common.data.daily.SleepStateItem";
 
     private static volatile Application sApp;
     private static volatile ClassLoader sLoader;
+    private static final ScheduledExecutorService sPokeScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "SMHS-SummaryPoke");
+        t.setDaemon(true);
+        return t;
+    });
 
     private MiHealthHook() {}
 
@@ -199,8 +213,16 @@ public final class MiHealthHook {
                 if (cats.contains("activity")) {
                     JSONArray arr = queryValidStand(db, cutoffSec);
                     out.put("validStand", arr);
+                    JSONArray fl = queryFloors(db, cutoffSec);
+                    out.put("floors", fl);
+                    total += arr.length() + fl.length();
+                    summary.append("站立=").append(arr.length()).append(" 楼层=").append(fl.length()).append(" ");
+                }
+                if (cats.contains("exercise")) {
+                    JSONArray arr = queryExercises(db, cutoffSec);
+                    out.put("exercise", arr);
                     total += arr.length();
-                    summary.append("站立=").append(arr.length()).append(" ");
+                    summary.append("运动=").append(arr.length()).append(" ");
                 }
             } finally {
                 db.close();
@@ -242,7 +264,7 @@ public final class MiHealthHook {
 
     private static JSONArray queryWeight(SQLiteDatabase db, long cutoffSec) {
         JSONArray arr = new JSONArray();
-        String sql = "SELECT time, weight, bmi, bodyFatRate, moistureRate, boneMass, basalMetabolism, muscleMass, proteinRate, visceralFat, zoneOffsetInSec " +
+        String sql = "SELECT time, weight, bmi, bodyFatRate, moistureRate, boneMass, basalMetabolism, muscleMass, proteinRate, visceralFat, zoneOffsetInSec, value " +
                 "FROM weight_item_record WHERE sid != ? AND isDeleted = 0 AND time >= ? ORDER BY time ASC";
         try (Cursor c = db.rawQuery(sql, new String[]{SyncContract.MI_VIRTUAL_SID, String.valueOf(cutoffSec)})) {
             while (c.moveToNext()) {
@@ -251,15 +273,46 @@ public final class MiHealthHook {
                 JSONObject o = new JSONObject();
                 o.put("timeSec", c.getLong(0));
                 o.put("weight", w);
-                o.put("bmi", c.isNull(2) ? 0.0 : c.getDouble(2));
-                o.put("bodyFat", c.isNull(3) ? 0.0 : c.getDouble(3));
-                o.put("water", c.isNull(4) ? 0.0 : c.getDouble(4));
-                o.put("boneMass", c.isNull(5) ? 0.0 : c.getDouble(5));
-                o.put("bmr", c.isNull(6) ? 0.0 : c.getDouble(6));
-                o.put("muscleMass", c.isNull(7) ? 0.0 : c.getDouble(7));
-                o.put("protein", c.isNull(8) ? 0.0 : c.getDouble(8));
-                o.put("visceralFat", c.isNull(9) ? 0.0 : c.getDouble(9));
-                o.put("tzOffsetSec", c.isNull(10) ? 28800 : c.getInt(10));
+                double bmi = c.isNull(2) ? 0.0 : c.getDouble(2);
+                double bodyFat = c.isNull(3) ? 0.0 : c.getDouble(3);
+                double waterRate = c.isNull(4) ? 0.0 : c.getDouble(4);
+                double boneMass = c.isNull(5) ? 0.0 : c.getDouble(5);
+                double bmr = c.isNull(6) ? 0.0 : c.getDouble(6);
+                double colMuscle = c.isNull(7) ? 0.0 : c.getDouble(7);
+                double protein = c.isNull(8) ? 0.0 : c.getDouble(8);
+                double visceralFat = c.isNull(9) ? 0.0 : c.getDouble(9);
+                int tz = c.isNull(10) ? 28800 : c.getInt(10);
+
+                String rawVal = c.isNull(11) ? null : c.getString(11);
+                JSONObject vj = (rawVal != null && rawVal.startsWith("{")) ? new JSONObject(rawVal) : new JSONObject();
+                double skelKg = vj.optDouble("skeletal_muscle_mass", 0.0);
+                double muscleKg = vj.optDouble("muscle_mass", 0.0);
+                double muscleRate = vj.optDouble("muscle_rate", colMuscle);
+                double moistureKg = vj.optDouble("body_moisture_mass", 0.0);
+                double fatMass = vj.optDouble("fat_mass", 0.0);
+                double fatFree = vj.optDouble("fat_free_body", 0.0);
+                if (bodyFat <= 0) bodyFat = vj.optDouble("body_fat_rate", 0.0);
+                if (waterRate <= 0) waterRate = vj.optDouble("moisture_rate", 0.0);
+                if (moistureKg <= 0 && waterRate > 0) moistureKg = w * waterRate / 100.0;
+                if (fatMass <= 0 && bodyFat > 0) fatMass = w * bodyFat / 100.0;
+                if (fatFree <= 0 && fatMass > 0) fatFree = w - fatMass;
+
+                o.put("bmi", bmi);
+                o.put("bodyFat", bodyFat);
+                o.put("fatMass", fatMass);
+                o.put("fatFreeBody", fatFree);
+                o.put("water", waterRate);
+                o.put("waterRate", waterRate);
+                o.put("bodyMoistureMass", moistureKg);
+                o.put("boneMass", boneMass);
+                o.put("bmr", bmr);
+                o.put("skeletalMuscleMass", skelKg);
+                o.put("muscleMassKg", muscleKg);
+                o.put("muscleRate", muscleRate);
+                o.put("muscleMass", skelKg > 0 ? skelKg : muscleKg);
+                o.put("protein", protein);
+                o.put("visceralFat", visceralFat);
+                o.put("tzOffsetSec", tz);
                 arr.put(o);
             }
         } catch (Throwable t) { log("queryWeight error: " + t); }
@@ -364,25 +417,101 @@ public final class MiHealthHook {
 
     private static JSONArray querySleep(SQLiteDatabase db, long cutoffSec) {
         JSONArray arr = new JSONArray();
-        String sql = "SELECT time, zoneOffsetInSec, value FROM sleep_segment " +
+        String sql = "SELECT sid, time, zoneOffsetInSec, value FROM sleep_segment " +
                 "WHERE sid != ? AND isDeleted = 0 AND time >= ? ORDER BY time ASC";
         try (Cursor c = db.rawQuery(sql, new String[]{SyncContract.MI_VIRTUAL_SID, String.valueOf(cutoffSec)})) {
             while (c.moveToNext()) {
-                int tz = c.isNull(1) ? 28800 : c.getInt(1);
-                String val = c.getString(2);
+                String sid = c.isNull(0) ? "" : c.getString(0);
+                // Skip phone screen-usage fallback tracker (hlth.gen_* trace-only)
+                if (sid.startsWith("hlth.gen_")) continue;
+                int tz = c.isNull(2) ? 28800 : c.getInt(2);
+                String val = c.getString(3);
                 if (val == null) continue;
                 JSONObject v = new JSONObject(val);
+                int deep = v.optInt("sleep_deep_duration", 0);
+                int light = v.optInt("sleep_light_duration", 0);
+                int rem = v.optInt("sleep_rem_duration", 0);
+                int trace = v.optInt("sleep_trace_duration", 0);
+                if (deep == 0 && light == 0 && rem == 0 && trace > 0) continue;
                 long bed = v.optLong("bedtime", v.optLong("device_bedtime", 0));
-                long wake = v.optLong("wake_up_time", v.optLong("device_wake_up_time", c.getLong(0)));
+                long wake = v.optLong("wake_up_time", v.optLong("device_wake_up_time", c.getLong(1)));
                 if (bed <= 0 || wake <= bed) continue;
                 JSONObject o = new JSONObject();
                 o.put("bedSec", bed);
                 o.put("wakeSec", wake);
                 o.put("tzOffsetSec", tz);
+                o.put("deepMin", deep);
+                o.put("lightMin", light);
+                o.put("remMin", rem);
+                o.put("sleepMin", v.optInt("duration", deep + light + rem));
                 if (v.has("items")) o.put("items", v.optJSONArray("items"));
                 arr.put(o);
             }
         } catch (Throwable t) { log("querySleep error: " + t); }
+        return arr;
+    }
+
+    private static JSONArray queryFloors(SQLiteDatabase db, long cutoffSec) {
+        JSONArray arr = new JSONArray();
+        String sql = "SELECT time, zoneOffsetInSec, value FROM step_record " +
+                "WHERE sid != ? AND key = 'floors' AND isDeleted = 0 AND time >= ? ORDER BY time ASC";
+        try (Cursor c = db.rawQuery(sql, new String[]{SyncContract.MI_VIRTUAL_SID, String.valueOf(cutoffSec)})) {
+            while (c.moveToNext()) {
+                long t = c.getLong(0);
+                int tz = c.isNull(1) ? 28800 : c.getInt(1);
+                String val = c.getString(2);
+                if (val == null || val.isEmpty()) continue;
+                JSONObject v = new JSONObject(val);
+                int floors = v.optInt("floors", 0);
+                if (floors <= 0) continue;
+                JSONObject o = new JSONObject();
+                o.put("startSec", t);
+                o.put("floors", floors);
+                o.put("tzOffsetSec", tz);
+                arr.put(o);
+            }
+        } catch (Throwable t) { log("queryFloors error: " + t); }
+        return arr;
+    }
+
+    private static JSONArray queryExercises(SQLiteDatabase db, long cutoffSec) {
+        JSONArray arr = new JSONArray();
+        String sql = "SELECT time, zoneOffsetInSec, value FROM sport_report " +
+                "WHERE sid != ? AND isDeleted = 0 AND time >= ? ORDER BY time ASC";
+        try (Cursor c = db.rawQuery(sql, new String[]{SyncContract.MI_VIRTUAL_SID, String.valueOf(cutoffSec)})) {
+            while (c.moveToNext()) {
+                long t = c.getLong(0);
+                int tz = c.isNull(1) ? 28800 : c.getInt(1);
+                String val = c.getString(2);
+                if (val == null || val.isEmpty()) continue;
+                JSONObject v = new JSONObject(val);
+                int dur = v.optInt("duration", 0);
+                if (dur < 10) continue;
+                long st = v.optLong("start_time", t);
+                long en = v.optLong("end_time", st + dur);
+                JSONObject o = new JSONObject();
+                o.put("startSec", st);
+                o.put("endSec", Math.max(en, st + dur));
+                o.put("duration", dur);
+                o.put("miSportType", v.optInt("sport_type", 8));
+                o.put("calories", v.optInt("calories", 0));
+                o.put("totalCal", v.optInt("total_cal", v.optInt("calories", 0)));
+                o.put("distance", v.optInt("distance", 0));
+                o.put("avgHr", v.optInt("avg_hrm", 0));
+                o.put("maxHr", v.optInt("max_hrm", 0));
+                o.put("minHr", v.optInt("min_hrm", 0));
+                o.put("avgSpeedKmh", v.optDouble("avg_speed", 0.0));
+                o.put("maxSpeedKmh", v.optDouble("max_speed", 0.0));
+                o.put("avgCadence", v.optInt("avg_cadence", 0));
+                o.put("maxCadence", v.optInt("max_cadence", 0));
+                o.put("steps", v.optInt("steps", 0));
+                o.put("strokes", v.optInt("stroke_count", 0));
+                o.put("riseHeight", v.optDouble("rise_height", 0.0));
+                o.put("fallHeight", v.optDouble("fall_height", 0.0));
+                o.put("tzOffsetSec", tz);
+                arr.put(o);
+            }
+        } catch (Throwable t) { log("queryExercises error: " + t); }
         return arr;
     }
 
@@ -463,10 +592,29 @@ public final class MiHealthHook {
                 int n = importFloors(recorder, floorArr, tzOffsetSec);
                 total += n; summary.append("楼层=").append(n).append(" ");
             }
+            JSONArray stageArr = q.optJSONArray("activeStages");
+            if (stageArr != null && stageArr.length() > 0) {
+                int n = importActiveStages(recorder, stageArr, tzOffsetSec);
+                total += n; summary.append("活动段=").append(n).append(" ");
+            }
+            JSONArray intArr = q.optJSONArray("intensity");
+            if (intArr != null && intArr.length() > 0) {
+                int n = importIntensity(recorder, intArr, tzOffsetSec);
+                total += n; summary.append("强度=").append(n).append(" ");
+            }
             JSONArray weightArr = q.optJSONArray("weight");
             if (weightArr != null && weightArr.length() > 0) {
-                int n = importWeightsDirect(weightArr, tzOffsetSec);
+                int n = importWeights(recorder, weightArr, tzOffsetSec);
                 total += n; summary.append("体重=").append(n).append(" ");
+            }
+            JSONArray exArr = q.optJSONArray("exercise");
+            if (exArr != null && exArr.length() > 0) {
+                int n = importExercises(recorder, exArr, tzOffsetSec);
+                total += n; summary.append("运动=").append(n).append(" ");
+            }
+
+            if (total > 0) {
+                triggerSummaryRefresh();
             }
 
             Bundle b = makeBundle(true, "小米写入完成 (共 " + total + " 条): " + summary.toString().trim());
@@ -476,6 +624,60 @@ public final class MiHealthHook {
             log("handleImport error: " + t);
             return makeBundle(false, "小米写入失败: " + t.getMessage());
         }
+    }
+
+    private static int importWeights(Object recorder, JSONArray arr, int defaultTz) {
+        try {
+            Class<?> itemCls = XposedHelpers.findClass(ITEM_PKG + ".WeightItem", sLoader);
+            Constructor<?> ctor = itemCls.getConstructor(
+                    long.class, float.class, Float.class, Float.class, Float.class,
+                    Float.class, Integer.class, Float.class, Float.class, Float.class);
+            List<Object> items = new ArrayList<>(arr.length());
+            int lastTz = defaultTz;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject r = arr.getJSONObject(i);
+                long t = r.getLong("timeSec");
+                float w = (float) r.getDouble("weight");
+                if (w <= 10f) continue;
+                lastTz = r.optInt("tzOffsetSec", defaultTz);
+                double bmi = r.optDouble("bmi", 0.0);
+                double fatPct = r.optDouble("bodyFat", 0.0);
+                double waterPct = r.optDouble("waterRate", r.optDouble("water", 0.0));
+                double bone = r.optDouble("boneMass", 0.0);
+                double bmr = r.optDouble("bmr", 0.0);
+                double muscleRate = r.optDouble("muscleRate", 0.0);
+                double protein = r.optDouble("protein", 0.0);
+                double visceral = r.optDouble("visceralFat", 0.0);
+                Object item = ctor.newInstance(
+                        t,
+                        w,
+                        bmi > 0 ? (float) bmi : null,
+                        fatPct > 0 ? (float) fatPct : null,
+                        waterPct > 0 ? (float) waterPct : null,
+                        bone > 0 ? (float) bone : null,
+                        bmr > 0 ? (int) Math.round(bmr) : null,
+                        muscleRate > 0 ? (float) muscleRate : null,
+                        protein > 0 ? (float) protein : null,
+                        visceral > 0 ? (float) visceral : null);
+                double skelKg = r.optDouble("skeletalMuscleMass", 0.0);
+                double muscleKg = r.optDouble("muscleMassKg", 0.0);
+                double fatMass = r.optDouble("fatMass", 0.0);
+                double waterKg = r.optDouble("bodyMoistureMass", 0.0);
+                double fatFree = r.optDouble("fatFreeBody", 0.0);
+                if (skelKg > 0) XposedHelpers.callMethod(item, "setSkeletalMuscleMass", Float.valueOf((float) skelKg));
+                if (muscleKg > 0) XposedHelpers.callMethod(item, "setMuscleMass", Float.valueOf((float) muscleKg));
+                if (fatMass > 0) XposedHelpers.callMethod(item, "setFatMass", Float.valueOf((float) fatMass));
+                if (waterKg > 0) XposedHelpers.callMethod(item, "setBodyMoistureMass", Float.valueOf((float) waterKg));
+                if (fatFree > 0) XposedHelpers.callMethod(item, "setFatFreeBody", Float.valueOf((float) fatFree));
+                items.add(item);
+            }
+            if (!items.isEmpty()) {
+                return invokeChunked(recorder, "recordWeight", itemCls, items, lastTz);
+            }
+        } catch (Throwable t) {
+            log("recordWeight failed, fallback direct: " + t);
+        }
+        return importWeightsDirect(arr, defaultTz);
     }
 
     private static int importWeightsDirect(JSONArray arr, int defaultTz) {
@@ -493,13 +695,26 @@ public final class MiHealthHook {
                 int tz = r.optInt("tzOffsetSec", defaultTz);
                 double w = r.getDouble("weight");
                 long zero0 = ((t + tz) / 86400L) * 86400L;
+                double fatPct = r.optDouble("bodyFat", 0);
+                double waterPct = r.optDouble("waterRate", r.optDouble("water", 0));
+                double waterKg = r.optDouble("bodyMoistureMass", 0);
+                double muscleRate = r.optDouble("muscleRate", 0);
+                double muscleKg = r.optDouble("muscleMassKg", 0);
+                double skelKg = r.optDouble("skeletalMuscleMass", 0);
+                double fatMass = r.optDouble("fatMass", 0);
                 JSONObject v = new JSONObject();
                 v.put("weight", w);
                 v.put("time", t);
-                if (r.optDouble("bodyFat", 0) > 0) v.put("body_fat_rate", r.optDouble("bodyFat"));
-                if (r.optDouble("muscleMass", 0) > 0) v.put("muscle_mass", r.optDouble("muscleMass"));
-                if (r.optDouble("water", 0) > 0) v.put("moisture_rate", r.optDouble("water"));
+                if (r.optDouble("bmi", 0) > 0) v.put("bmi", r.optDouble("bmi"));
+                if (fatPct > 0) v.put("body_fat_rate", fatPct);
+                if (fatMass > 0) v.put("fat_mass", fatMass);
+                if (waterPct > 0) v.put("moisture_rate", waterPct);
+                if (waterKg > 0) v.put("body_moisture_mass", waterKg);
+                if (muscleRate > 0) v.put("muscle_rate", muscleRate);
+                if (muscleKg > 0) v.put("muscle_mass", muscleKg);
+                if (skelKg > 0) v.put("skeletal_muscle_mass", skelKg);
                 if (r.optDouble("bmr", 0) > 0) v.put("basal_metabolism", Math.round(r.optDouble("bmr")));
+                if (r.optDouble("visceralFat", 0) > 0) v.put("visceral_fat", r.optDouble("visceralFat"));
 
                 ContentValues cv = new ContentValues();
                 cv.put("key", "weight");
@@ -508,13 +723,13 @@ public final class MiHealthHook {
                 cv.put("zeroTimeIn0Tz", zero0);
                 cv.put("weight", (float) w);
                 cv.put("bmi", (float) r.optDouble("bmi", 0.0));
-                cv.put("bodyFatRate", (float) r.optDouble("bodyFat", 0.0));
-                cv.put("moistureRate", (float) r.optDouble("water", 0.0));
-                cv.put("boneMass", 0f);
+                cv.put("bodyFatRate", (float) fatPct);
+                cv.put("moistureRate", (float) waterPct);
+                cv.put("boneMass", (float) r.optDouble("boneMass", 0.0));
                 cv.put("basalMetabolism", (int) Math.round(r.optDouble("bmr", 0.0)));
-                cv.put("muscleMass", (float) r.optDouble("muscleMass", 0.0));
-                cv.put("proteinRate", 0f);
-                cv.put("visceralFat", 0f);
+                cv.put("muscleMass", (float) muscleRate);
+                cv.put("proteinRate", (float) r.optDouble("protein", 0.0));
+                cv.put("visceralFat", (float) r.optDouble("visceralFat", 0.0));
                 cv.put("value", v.toString());
                 cv.put("endTime", t);
                 cv.put("zoneOffsetInSec", tz);
@@ -523,7 +738,7 @@ public final class MiHealthHook {
                 cv.put("endTimeIn0Tz", t + tz);
                 cv.put("isUpload", 0);
                 cv.put("isDeleted", 0);
-                long row = db.insertWithOnConflict("weight_item_record", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+                long row = db.insertWithOnConflict("weight_item_record", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
                 if (row > 0) inserted++;
             }
             db.setTransactionSuccessful();
@@ -561,13 +776,22 @@ public final class MiHealthHook {
         Class<?> stateCls = XposedHelpers.findClass(SLEEP_STATE_ITEM_CLASS, sLoader);
         Constructor<?> stateCtor = stateCls.getConstructor(long.class, long.class, int.class);
         Constructor<?> builderCtor = builderCls.getConstructor();
+        Method hrvMethod = null;
+        for (Method m : builderCls.getMethods()) {
+            if ("hrv".equals(m.getName()) && m.getParameterCount() == 11) {
+                hrvMethod = m;
+                break;
+            }
+        }
 
         List<Object> reports = new ArrayList<>();
+        List<Integer> reportTzs = new ArrayList<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject r = arr.getJSONObject(i);
             Object b = builderCtor.newInstance();
             int tz = r.optInt("tzOffsetSec", defaultTz);
             XposedHelpers.callMethod(b, "setTzIn15Min", Integer.valueOf(tz / 900));
+            XposedHelpers.callMethod(b, "version", Integer.valueOf(r.optInt("version", 4)));
             long bed = r.getLong("bedSec");
             long wake = r.getLong("wakeSec");
             XposedHelpers.callMethod(b, "bedTime", bed);
@@ -580,6 +804,39 @@ public final class MiHealthHook {
             XposedHelpers.callMethod(b, "sleepDuration", r.optInt("sleepMin", (int) ((wake - bed) / 60)));
             XposedHelpers.callMethod(b, "setWakeCount", Integer.valueOf(r.optInt("wakeCount", 0)));
             XposedHelpers.callMethod(b, "setWakeDuration", Integer.valueOf(r.optInt("wakeMin", 0)));
+            if (r.optInt("traceMin", 0) > 0) {
+                XposedHelpers.callMethod(b, "sleepTraceDuration", r.optInt("traceMin"));
+            }
+            if (r.optInt("sleepEfficiency", 0) > 0) {
+                XposedHelpers.callMethod(b, "sleepEfficiency", Integer.valueOf(r.optInt("sleepEfficiency")));
+            }
+            if (r.optInt("avgHr", 0) > 0) {
+                XposedHelpers.callMethod(b, "hr",
+                        r.optInt("avgHr"),
+                        r.optInt("maxHr", r.optInt("avgHr")),
+                        r.optInt("minHr", r.optInt("avgHr")));
+            }
+            if (r.optInt("avgSpo2", 0) > 0) {
+                XposedHelpers.callMethod(b, "spo2",
+                        r.optInt("avgSpo2"),
+                        r.optInt("maxSpo2", r.optInt("avgSpo2")),
+                        r.optInt("minSpo2", r.optInt("avgSpo2")));
+            }
+            if (r.optInt("avgBreath", 0) > 0) {
+                XposedHelpers.callMethod(b, "avgBreathRate", r.optInt("avgBreath"));
+            }
+            if (hrvMethod != null && r.optInt("hrvAvg", 0) > 0) {
+                try {
+                    hrvMethod.invoke(b,
+                            Long.valueOf(r.optLong("hrvTime", wake)),
+                            Integer.valueOf(r.optInt("hrvAvg")),
+                            Integer.valueOf(r.optInt("hrvMin", r.optInt("hrvAvg"))),
+                            Integer.valueOf(r.optInt("hrvMax", r.optInt("hrvAvg"))),
+                            null, null,
+                            Integer.valueOf(r.optInt("hrvStd", 0)),
+                            null, null, null, null);
+                } catch (Throwable ignored) {}
+            }
             List<Object> stages = new ArrayList<>();
             JSONArray st = r.optJSONArray("stages");
             if (st != null) {
@@ -590,13 +847,42 @@ public final class MiHealthHook {
             }
             XposedHelpers.callMethod(b, "setSleepState", stages);
             Object built = XposedHelpers.callMethod(b, "build");
-            if (built != null) reports.add(built);
+            if (built != null) {
+                reports.add(built);
+                reportTzs.add(tz);
+            }
         }
         if (reports.isEmpty()) return 0;
-        Object array = Array.newInstance(reportCls, reports.size());
-        for (int i = 0; i < reports.size(); i++) Array.set(array, i, reports.get(i));
-        Method m = recorder.getClass().getMethod("recordSleepSegment", String.class, int.class, array.getClass());
-        m.invoke(recorder, SyncContract.MI_VIRTUAL_SID, defaultTz, array);
+
+        // Prefer FitnessDBDataUpdater.recordDailyRecord(..., allowUpdate=true) so previously inverted/empty sleep rows are updated
+        boolean updatedViaDbUpdater = false;
+        try {
+            Class<?> updaterCls = XposedHelpers.findClass(DB_UPDATER_CLASS, sLoader);
+            Class<?> modelCls = XposedHelpers.findClass(ITEM_PKG + ".DailyRecordItemModel", sLoader);
+            Class<?> itemBaseCls = XposedHelpers.findClass(ITEM_PKG + ".DailyRecordItem", sLoader);
+            Constructor<?> modelCtor = modelCls.getConstructor(long.class, int.class, itemBaseCls);
+            Object comp = XposedHelpers.getStaticObjectField(updaterCls, "INSTANCE");
+            Object updater = XposedHelpers.callMethod(comp, "getInstance");
+            List<Object> models = new ArrayList<>(reports.size());
+            for (int i = 0; i < reports.size(); i++) {
+                Object rpt = reports.get(i);
+                long wake = (Long) XposedHelpers.callMethod(rpt, "getWakeupTime");
+                Object model = modelCtor.newInstance(wake, reportTzs.get(i), rpt);
+                XposedHelpers.callMethod(model, "setCompleteSleep", Boolean.TRUE);
+                models.add(model);
+            }
+            Boolean ok = (Boolean) XposedHelpers.callMethod(updater, "recordDailyRecord",
+                    "sleep", SyncContract.MI_VIRTUAL_SID, models, false, true);
+            updatedViaDbUpdater = Boolean.TRUE.equals(ok);
+        } catch (Throwable t) {
+            log("recordDailyRecord allowUpdate fallback: " + t);
+        }
+        if (!updatedViaDbUpdater) {
+            Object array = Array.newInstance(reportCls, reports.size());
+            for (int i = 0; i < reports.size(); i++) Array.set(array, i, reports.get(i));
+            Method m = recorder.getClass().getMethod("recordSleepSegment", String.class, int.class, array.getClass());
+            m.invoke(recorder, SyncContract.MI_VIRTUAL_SID, defaultTz, array);
+        }
         return reports.size();
     }
 
@@ -658,6 +944,131 @@ public final class MiHealthHook {
             items.add(ctor.newInstance(r.getLong("startSec"), r.getInt("floors")));
         }
         return invokeChunked(recorder, "recordFloors", itemCls, items, tzOffsetSec);
+    }
+
+    private static int importActiveStages(Object recorder, JSONArray arr, int tzOffsetSec) throws Exception {
+        Class<?> itemCls = XposedHelpers.findClass(ITEM_PKG + ".ActiveStageItem", sLoader);
+        Constructor<?> ctor = itemCls.getConstructor(long.class, long.class, int.class, Integer.class, int.class, int.class);
+        List<Object> items = new ArrayList<>(arr.length());
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject r = arr.getJSONObject(i);
+            items.add(ctor.newInstance(
+                    r.getLong("startSec"),
+                    r.getLong("endSec"),
+                    r.optInt("type", 3),
+                    Integer.valueOf(r.optInt("steps", 0)),
+                    r.optInt("distance", 0),
+                    r.optInt("calories", 0)));
+        }
+        return invokeChunked(recorder, "recordActiveStage", itemCls, items, tzOffsetSec);
+    }
+
+    private static int importIntensity(Object recorder, JSONArray arr, int tzOffsetSec) throws Exception {
+        Class<?> itemCls = XposedHelpers.findClass(ITEM_PKG + ".MHStrengthItem", sLoader);
+        Constructor<?> ctor = itemCls.getConstructor(long.class);
+        List<Object> items = new ArrayList<>(arr.length());
+        for (int i = 0; i < arr.length(); i++) {
+            long ts = arr.optLong(i, 0);
+            if (ts > 0) items.add(ctor.newInstance(ts));
+        }
+        return invokeChunked(recorder, "recordMHStrength", itemCls, items, tzOffsetSec);
+    }
+
+    private static int importExercises(Object recorder, JSONArray arr, int defaultTz) {
+        int written = 0;
+        try {
+            Class<?> idBuilderCls = XposedHelpers.findClass(FITNESS_DATA_ID_BUILDER_CLASS, sLoader);
+            Class<?> reportCls = XposedHelpers.findClass(SPORT_REPORT_CLASS, sLoader);
+            Class<?> idCls = idBuilderCls.getEnclosingClass();
+            Constructor<?> reportCtor = reportCls.getConstructor(idCls);
+
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject r = arr.getJSONObject(i);
+                long startSec = r.getLong("startSec");
+                int dur = r.optInt("duration", 0);
+                if (dur < 10) continue;
+                int tz = r.optInt("tzOffsetSec", defaultTz);
+                int miType = r.optInt("miSportType", 8);
+                int miProto = r.optInt("miProtoType", miType);
+
+                Object idBuilder = idBuilderCls.getConstructor().newInstance();
+                XposedHelpers.callMethod(idBuilder, "fileType", 2);
+                XposedHelpers.callMethod(idBuilder, "sportType", miType);
+                XposedHelpers.callMethod(idBuilder, "timeStampInSec", startSec);
+                XposedHelpers.callMethod(idBuilder, "timeZoneIn15Min", tz / 900);
+                XposedHelpers.callMethod(idBuilder, "version", 9);
+                Object dataId = XposedHelpers.callMethod(idBuilder, "build");
+
+                Object report = reportCtor.newInstance(dataId);
+                XposedHelpers.callMethod(report, "setProtoType", miProto);
+                XposedHelpers.callMethod(report, "setSportType", miType);
+                XposedHelpers.callMethod(report, "setStartTime", startSec);
+                XposedHelpers.callMethod(report, "setEndTime", r.optLong("endSec", startSec + dur));
+                XposedHelpers.callMethod(report, "setDuration", dur);
+                if (r.optInt("calories", 0) > 0) XposedHelpers.callMethod(report, "setCalories", Integer.valueOf(r.optInt("calories")));
+                if (r.optInt("totalCal", 0) > 0) XposedHelpers.callMethod(report, "setTotalCal", Integer.valueOf(r.optInt("totalCal")));
+                if (r.optInt("distance", 0) > 0) XposedHelpers.callMethod(report, "setDistance", Integer.valueOf(r.optInt("distance")));
+                if (r.optInt("avgHr", 0) > 0) XposedHelpers.callMethod(report, "setAvgHr", Integer.valueOf(r.optInt("avgHr")));
+                if (r.optInt("maxHr", 0) > 0) XposedHelpers.callMethod(report, "setMaxHr", Integer.valueOf(r.optInt("maxHr")));
+                if (r.optInt("minHr", 0) > 0) XposedHelpers.callMethod(report, "setMinHr", Integer.valueOf(r.optInt("minHr")));
+                if (r.optInt("steps", 0) > 0) XposedHelpers.callMethod(report, "setSteps", Integer.valueOf(r.optInt("steps")));
+                if (r.optDouble("avgSpeedKmh", 0) > 0) XposedHelpers.callMethod(report, "setAvgSpeed", Float.valueOf((float) r.optDouble("avgSpeedKmh")));
+                if (r.optDouble("maxSpeedKmh", 0) > 0) XposedHelpers.callMethod(report, "setMaxSpeed", Float.valueOf((float) r.optDouble("maxSpeedKmh")));
+                if (r.optInt("avgCadence", 0) > 0) XposedHelpers.callMethod(report, "setAvgCadence", Integer.valueOf(r.optInt("avgCadence")));
+                if (r.optInt("maxCadence", 0) > 0) XposedHelpers.callMethod(report, "setMaxCadence", Integer.valueOf(r.optInt("maxCadence")));
+                if (r.optDouble("riseHeight", 0) > 0) XposedHelpers.callMethod(report, "setRiseHeight", Float.valueOf((float) r.optDouble("riseHeight")));
+                if (r.optDouble("fallHeight", 0) > 0) XposedHelpers.callMethod(report, "setFallHeight", Float.valueOf((float) r.optDouble("fallHeight")));
+
+                Boolean ok = (Boolean) XposedHelpers.callMethod(recorder, "recordSportReport",
+                        SyncContract.MI_VIRTUAL_SID, tz, report);
+                if (Boolean.TRUE.equals(ok)) written++;
+            }
+        } catch (Throwable t) {
+            log("importExercises error: " + t);
+        }
+        return written;
+    }
+
+    private static void triggerSummaryRefresh() {
+        pokeSummaryNow();
+        sPokeScheduler.schedule(MiHealthHook::pokeSummaryNow, 3, TimeUnit.SECONDS);
+    }
+
+    private static void pokeSummaryNow() {
+        ClassLoader loader = sLoader;
+        if (loader == null) return;
+        try {
+            Class<?> cls = XposedHelpers.findClassIfExists(SUMMARY_SYNC_CLASS, loader);
+            if (cls != null) {
+                Object inst = null;
+                try { inst = XposedHelpers.getStaticObjectField(cls, "instance"); } catch (Throwable ignored) {}
+                if (inst == null) {
+                    try {
+                        Object comp = XposedHelpers.getStaticObjectField(cls, "INSTANCE");
+                        if (comp != null) inst = XposedHelpers.callMethod(comp, "getInstance");
+                    } catch (Throwable ignored) {}
+                }
+                if (inst != null) {
+                    XposedHelpers.callMethod(inst, "doSummarySync", "recent_data_changed_broadcast", "watch_import");
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> hkCls = XposedHelpers.findClassIfExists(HEALTHKIT_CTRL_CLASS, loader);
+            if (hkCls != null) {
+                Object inst = XposedHelpers.getStaticObjectField(hkCls, "INSTANCE");
+                if (inst != null) {
+                    XposedHelpers.callMethod(inst, "triggerAggregation", "recent_data_changed_broadcast", "watch_import");
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (sApp != null) {
+                sApp.sendBroadcast(new Intent("recent_data_changed_broadcast")
+                        .setPackage(SyncContract.PKG_MIHEALTH)
+                        .putExtra("reason_data_changed", "watch_import"));
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static int invokeChunked(Object recorder, String methodName, Class<?> itemCls,

@@ -79,10 +79,10 @@ public final class SyncContract {
         HR("hr", "心率", "连续心率与单次心率采样", false),
         SPO2("spo2", "血氧", "血氧饱和度 (SpO2) 采样", false),
         STRESS("stress", "压力", "压力评分记录", false),
-        SLEEP("sleep", "睡眠与分期", "深睡/浅睡/REM/清醒分期与睡眠体征", false),
+        SLEEP("sleep", "睡眠与分期", "深睡/浅睡/REM/清醒分期与呼吸/心率/血氧/HRV", false),
         ACTIVITY("activity", "活动/站立/楼层", "活动分段、有效站立与楼层统计", false),
-        WEIGHT("weight", "体重与体成分", "体脂秤体重、BMI、体脂率、肌肉/水分/基础代谢", false),
-        EXERCISE("exercise", "运动记录", "骑行/跑步/步行/游泳等（下个版本更新）", true);
+        WEIGHT("weight", "体重与体成分", "体脂秤体重、BMI、体脂率、骨骼肌/肌肉/水分/基础代谢", false),
+        EXERCISE("exercise", "运动记录", "跑步、步行、骑行、游泳、徒步与自由训练等", false);
 
         public final String key;
         public final String title;
