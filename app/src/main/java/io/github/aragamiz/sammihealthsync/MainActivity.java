@@ -2,6 +2,7 @@ package io.github.aragamiz.sammihealthsync;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.res.ColorStateList;
@@ -9,6 +10,7 @@ import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
@@ -45,6 +47,8 @@ public final class MainActivity extends Activity {
     private final Map<SyncContract.SyncCategory, TextView> dirBadges = new EnumMap<>(SyncContract.SyncCategory.class);
     private TextView lookbackBtn;
     private TextView autoSyncBtn;
+    private TextView updatePill;
+    private volatile boolean updateCheckRunning = false;
 
     /** Hooked by HookEntry to return true when LSPosed module is active. */
     public static boolean isModuleActive() {
@@ -148,6 +152,7 @@ public final class MainActivity extends Activity {
         buildUi();
         refreshEnvironment();
         maybeShowOnboarding(false);
+        maybeAutoCheckUpdate();
     }
 
     @Override
@@ -183,10 +188,18 @@ public final class MainActivity extends Activity {
         title.setTextColor(pal.textPrimary);
         title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        updatePill = makePill("检查更新", pal.secondaryContainer, pal.onSecondaryContainer);
+        LinearLayout.LayoutParams lpUpd = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpUpd.rightMargin = dp(8);
+        updatePill.setLayoutParams(lpUpd);
+        updatePill.setOnClickListener(v -> checkForUpdates(true));
+
         TextView guidePill = makePill("使用引导", pal.primaryContainer, pal.onPrimaryContainer);
         guidePill.setOnClickListener(v -> maybeShowOnboarding(true));
 
         headerRow.addView(title);
+        headerRow.addView(updatePill);
         headerRow.addView(guidePill);
         root.addView(headerRow);
 
@@ -665,6 +678,98 @@ public final class MainActivity extends Activity {
                 }
             });
         });
+    }
+
+    private void maybeAutoCheckUpdate() {
+        SharedPreferences sp = getSharedPreferences("sammihealthsync_prefs", MODE_PRIVATE);
+        long now = System.currentTimeMillis();
+        long last = sp.getLong("last_update_check_ms", 0L);
+        if (now - last >= 12L * 3600L * 1000L) {
+            sp.edit().putLong("last_update_check_ms", now).apply();
+            checkForUpdates(false);
+        }
+    }
+
+    private void checkForUpdates(boolean manual) {
+        if (updateCheckRunning) return;
+        updateCheckRunning = true;
+        if (manual) {
+            appendLog("[检查更新] 正在查询 GitHub 最新版本...");
+            runOnUiThread(() -> { if (updatePill != null) updatePill.setText("检查中..."); });
+        }
+        String localVer = getVersion(getPackageName());
+        if (localVer == null) localVer = "0.2.0";
+        final String curVer = localVer;
+        Thread t = new Thread(() -> {
+            GitHubUpdater.CheckResult res = GitHubUpdater.checkLatest(curVer);
+            updateCheckRunning = false;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (res.ok && res.hasUpdate) {
+                    if (updatePill != null) {
+                        updatePill.setText("新版本 v" + res.latestVersion);
+                        updatePill.setBackground(makeRoundedBg(pal.tertiaryContainer, dp(16)));
+                        updatePill.setTextColor(pal.onTertiaryContainer);
+                    }
+                    appendLog("[检查更新] 发现新版本 v" + res.latestVersion + "（当前 v" + res.currentVersion + "）");
+                    showUpdateDialog(res);
+                } else if (manual) {
+                    if (updatePill != null) {
+                        updatePill.setText("检查更新");
+                        updatePill.setBackground(makeRoundedBg(pal.secondaryContainer, dp(16)));
+                        updatePill.setTextColor(pal.onSecondaryContainer);
+                    }
+                    if (res.ok) {
+                        appendLog("[检查更新] 当前已是最新版本 v" + res.currentVersion);
+                    } else {
+                        appendLog("[检查更新] 失败: " + res.error);
+                    }
+                    showUpdateDialog(res);
+                }
+            });
+        }, "SMHS-UpdateCheck");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void showUpdateDialog(GitHubUpdater.CheckResult res) {
+        int theme = pal.dark
+                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        AlertDialog.Builder b = new AlertDialog.Builder(this, theme);
+        if (!res.ok) {
+            b.setTitle("检查更新失败")
+             .setMessage("无法连接到 GitHub Releases 接口：" + res.error + "\n\n可手动前往仓库 Releases 页面查看。")
+             .setPositiveButton("打开 Releases", (d, w) -> openUrl(res.htmlUrl))
+             .setNegativeButton("关闭", null);
+        } else if (res.hasUpdate) {
+            StringBuilder msg = new StringBuilder();
+            msg.append("当前版本: v").append(res.currentVersion)
+               .append("\n最新版本: v").append(res.latestVersion);
+            if (!res.notes.isEmpty()) {
+                msg.append("\n\n更新内容:\n").append(res.notes);
+            }
+            b.setTitle("发现新版本")
+             .setMessage(msg.toString())
+             .setPositiveButton("下载更新", (d, w) -> openUrl(res.downloadUrl))
+             .setNeutralButton("查看详情", (d, w) -> openUrl(res.htmlUrl))
+             .setNegativeButton("暂不更新", null);
+        } else {
+            b.setTitle("已是最新版本")
+             .setMessage("当前版本 v" + res.currentVersion + " 已是 GitHub 最新版本"
+                     + (res.latestVersion.isEmpty() ? "。" : "（Latest: v" + res.latestVersion + "）。"))
+             .setPositiveButton("确定", null)
+             .setNeutralButton("GitHub Releases", (d, w) -> openUrl(res.htmlUrl));
+        }
+        b.show();
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法打开浏览器: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private int dp(int v) {
