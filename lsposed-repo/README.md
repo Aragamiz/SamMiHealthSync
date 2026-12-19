@@ -12,8 +12,9 @@
 
 ## 使用说明
 
-1. 在 LSPosed 中启用本模块（已声明静态作用域：`com.sec.android.app.shealth`、`com.mi.health`、`io.github.aragamiz.sammihealthsync`），重启两款健康 App；
-2. 在 KernelSU / Magisk 中授予本应用 Root 权限；
-3. 打开 `SamMiHealthSync`，为所需数据选择同步方向后点击「探测双端通道」→「立即执行双向同步」。
+1. 确认三星健康（`com.sec.android.app.shealth`）版本为 **`7.00.x` 及以上**（已实测 `7.00.6.012`；旧版 `6.30.x` 如 `6.30.5.106` 会因缺少 `com.samsung.android.database.sqlite.SQLiteDatabase` 导致同步失败）；
+2. 在 LSPosed 中启用本模块（已声明静态作用域：`com.sec.android.app.shealth`、`com.mi.health`、`io.github.aragamiz.sammihealthsync`），强停/重启两款健康 App；
+3. 在 KernelSU / Magisk 中授予本应用 Root 权限；
+4. 打开 `SamMiHealthSync`，为所需数据选择同步方向后点击「探测双端通道」→「立即执行双向同步」。
 
 源码与问题反馈：[Aragamiz/SamMiHealthSync](https://github.com/Aragamiz/SamMiHealthSync)

@@ -33,7 +33,8 @@
 
 ## 使用要求与步骤
 
-1. **环境要求**：Android 10+（推荐 Android 12+ 享受莫奈取色）、Root（KernelSU / Magisk）+ LSPosed、已安装三星健康（`com.sec.android.app.shealth`）与小米运动健康（`com.mi.health`）。
+1. **环境要求**：Android 10+（推荐 Android 12+ 享受莫奈取色）、Root（KernelSU / Magisk）+ LSPosed、已安装 **三星健康（`com.sec.android.app.shealth` `7.00.x` 及以上，已实测 `7.00.6.012`）** 与小米运动健康（`com.mi.health`）。
+   > ⚠️ **版本兼容性提示**：三星健康 `6.30.x`（如 `6.30.5.106`）缺少 `com.samsung.android.database.sqlite.SQLiteDatabase`，同步时会报 `ClassNotFoundException`。若遇到此报错，请先将三星健康升级至 `7.00.x`（如 `7.00.6.012` 或更高版本）并强停一次三星健康后再重试。
 2. **启用模块**：在 LSPosed 中启用 `SamMiHealthSync`（静态作用域会自动勾选三星健康、小米运动健康、本应用），强停一次三星健康与小米运动健康。
 3. **授权 Root**：在 KernelSU / Magisk 中授予 `SamMiHealthSync` Root 权限。
 4. **配置并同步**：打开 App，按需点击各数据类型右侧标签设置方向（如：小米体脂秤选 `小米 → 三星`，Galaxy Watch 选 `三星 → 小米`），先点 **「探测双端通道」**，确认无误后点击 **「立即执行双向同步」**。
